@@ -120,6 +120,16 @@ typedef int (dio_iodone_t)(struct kiocb *iocb, loff_t offset,
 #define MAY_WRITE_OWNER		0x00800000
 #define NFS41ACL_WRITE_ALL	(MAY_DELETE_CHILD|MAY_WRITE_ATTRS|MAY_DELETE|\
 				 MAY_WRITE_ACL|MAY_WRITE_OWNER|MAY_WRITE_NAMED_ATTRS)
+
+/*
+ * MAY_GENERIC_ALL holds the rights and flags of upstream Linux.
+ * generic_permission() can judge these from the mode bits, and it refuses
+ * any other bit on an inode with NFSv4 ACLs. So the NFSv4 rights above
+ * must never share a bit with them.
+ */
+#define MAY_GENERIC_ALL		(MAY_EXEC|MAY_WRITE|MAY_READ|MAY_APPEND|\
+				 MAY_ACCESS|MAY_OPEN|MAY_CHDIR|MAY_NOT_BLOCK)
+static_assert((MAY_GENERIC_ALL & NFS41ACL_WRITE_ALL) == 0);
 #endif
 
 /*
