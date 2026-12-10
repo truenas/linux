@@ -4027,6 +4027,10 @@ int SMB2_query_streams(const unsigned int xid, struct cifs_tcon *tcon,
 	 * in SMB2 response.
 	 *
 	 * NOTE: caller must free `data` on success.
+	 *
+	 * A directory has no default data stream, so the server can return
+	 * an empty FileStreamInformation buffer. That is a valid answer:
+	 * pass a minimum length of 0 and let the caller validate the entries.
 	 */
 
 	// force memory allocation
@@ -4034,9 +4038,7 @@ int SMB2_query_streams(const unsigned int xid, struct cifs_tcon *tcon,
 	*data = NULL;
 	return query_info(xid, tcon, persistent_fid, volatile_fid,
 			  FILE_STREAM_INFORMATION, SMB2_O_INFO_FILE, 0,
-			  CIFSMaxBufSize,
-			  sizeof(struct smb2_file_stream_info), (void **)data,
-			  plen);
+			  CIFSMaxBufSize, 0, (void **)data, plen);
 }
 #endif /* CONFIG_TRUENAS */
 
