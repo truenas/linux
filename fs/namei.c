@@ -413,6 +413,27 @@ int generic_permission(struct mnt_idmap *idmap, struct inode *inode,
 {
 	int ret;
 
+#ifdef CONFIG_TRUENAS
+	/*
+	 * The mode bits only hold read, write and execute. MAY_GENERIC_ALL is
+	 * those rights and the flags that change how they are checked. Any
+	 * other bit is an NFSv4 right, such as MAY_WRITE_OWNER, and only an
+	 * NFSv4 ACL can grant it.
+	 *
+	 * Such a bit reaches this function when the inode has no ->permission
+	 * hook, or when a hook does not know the bit and passes the mask on.
+	 * acl_permission_check() keeps only the read, write and execute bits,
+	 * so it cannot judge the right. Refuse the right instead. A new NFSv4
+	 * bit then fails closed until a hook knows how to judge it.
+	 *
+	 * The mask is tested first. IS_NFSV4ACL() reads the superblock, and
+	 * this runs for each step of each path walk, where the mask almost
+	 * never holds such a bit.
+	 */
+	if (unlikely(mask & ~MAY_GENERIC_ALL) && IS_NFSV4ACL(inode))
+		return -EACCES;
+#endif
+
 	/*
 	 * Do the basic permission checks.
 	 */
