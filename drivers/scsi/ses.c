@@ -37,6 +37,7 @@ struct ses_device {
 	short page1_num_types;
 	short page2_len;
 	short page10_len;
+	struct mutex lock;	/* serializes ses_enclosure_data_process() */
 };
 
 struct ses_component {
@@ -623,6 +624,7 @@ static void ses_enclosure_data_process(struct enclosure_device *edev,
 	unsigned char *hdr_buf = kzalloc(INIT_ALLOC_SIZE, GFP_KERNEL);
 	bool addr_refreshed = false;
 
+	mutex_lock(&ses_dev->lock);
 	if (!hdr_buf)
 		goto simple_populate;
 
@@ -741,6 +743,7 @@ static void ses_enclosure_data_process(struct enclosure_device *edev,
 	 */
 	if (!create && addr_refreshed)
 		ses_remove_stale_components(edev);
+	mutex_unlock(&ses_dev->lock);
 }
 
 static int ses_get_enclosure_pci_domain(struct enclosure_device *edev)
@@ -946,6 +949,7 @@ static int ses_intf_add(struct device *cdev)
 	hdr_buf = kzalloc(INIT_ALLOC_SIZE, GFP_KERNEL);
 	if (!hdr_buf || !ses_dev)
 		goto err_init_free;
+	mutex_init(&ses_dev->lock);
 
 	page = 1;
 	result = ses_recv_diag(sdev, page, hdr_buf, INIT_ALLOC_SIZE);
