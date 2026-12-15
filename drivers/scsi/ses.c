@@ -657,6 +657,9 @@ static void ses_read_page10(struct scsi_device *sdev,
 	if (ses_dev->page10_valid || len <= ses_dev->page10_len)
 		return;
 
+	sdev_printk(KERN_INFO, sdev,
+		    "DEBUG: page 10 grew from %d to %d bytes, re-reading\n",
+		    ses_dev->page10_len, len);
 	buf = kzalloc(len, GFP_KERNEL);
 	if (!buf)
 		return;
