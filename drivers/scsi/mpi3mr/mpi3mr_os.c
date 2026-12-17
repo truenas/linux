@@ -5434,6 +5434,16 @@ static long mpi3mr_process_nvme_cmd(struct mpi3mr_ioc *mrioc, struct mpi3_nvme_k
 	if (mrioc->bsg_cmds.state & MPI3MR_CMD_REPLY_VALID) {
 		memcpy(kencap->nvme_encap_reply,
 		    mrioc->bsg_cmds.reply, min(mrioc->reply_sz, kencap->rep_size));
+	} else if ((mrioc->bsg_cmds.ioc_status & MPI3_IOCSTATUS_STATUS_MASK) !=
+	    MPI3_IOCSTATUS_SUCCESS) {
+		/*
+		 * A status reply descriptor carries no NVMe completion entry,
+		 * so the failure would otherwise look like a success.
+		 */
+		dprint_bsg_err(mrioc, "%s: NVMe Passthrough request failed with ioc_status(0x%04x)\n",
+		    __func__, mrioc->bsg_cmds.ioc_status);
+		rval = -EIO;
+		goto out_mrioc_release;
 	}
 	if (drv_buf->data_dir == DMA_FROM_DEVICE) {
 		int desc_count, tmplen = 0;
@@ -5492,7 +5502,7 @@ static int mpi3_nvme_submit_command(struct mpi3mr_ioc *mrioc, struct nvme_comman
 		return (ret);
 
 	nvme_encap_reply = kzalloc(rep_size, GFP_KERNEL);
-	if (!nvme_encap_request)
+	if (!nvme_encap_reply)
 		goto free_req;
 
 	memset(&cqe, 0, sizeof(cqe));
@@ -5527,7 +5537,10 @@ static int mpi3_nvme_submit_command(struct mpi3mr_ioc *mrioc, struct nvme_comman
 
 	memcpy(&cqe, (u8*) nvme_encap_reply + offsetof(struct mpi3_nvme_encapsulated_error_reply,
 	    nvme_completion_entry), sizeof(cqe));
-	ret = cqe.status >> 1;
+	ret = le16_to_cpu(cqe.status) >> 1;
+	if (!ret && (le16_to_cpu(nvme_encap_reply->ioc_status) &
+	    MPI3_IOCSTATUS_STATUS_MASK) != MPI3_IOCSTATUS_SUCCESS)
+		ret = -EIO;
 	if (result)
 		*result = le64_to_cpu(cqe.result.u64);
 

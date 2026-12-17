@@ -1104,6 +1104,12 @@ _ctl_do_mpt_command(struct MPT3SAS_ADAPTER *ioc, struct mpt3_ioctl_command karg,
 		mpt3sas_check_cmd_timeout(ioc,
 		    ioc->ctl_cmds.status, mpi_request,
 		    karg.data_sge_offset, issue_reset);
+		/*
+		 * A command terminated by host reset never completed, so the
+		 * NVMe passthrough must not report it as successful.
+		 */
+		if (kencap)
+			ret = -EINTR;
 		goto issue_host_reset;
 	}
 
@@ -4551,6 +4557,7 @@ static int mpt3_nvme_submit_command(struct MPT3SAS_ADAPTER *ioc,
 	struct mpt3_nvme_kencap kencap;
 	struct mpt3_ioctl_command karg;
 	struct nvme_completion cqe;
+	MPI2DefaultReply_t reply;
 	int ret;
 	Mpi26NVMeEncapsulatedRequest_t *nvme_encap_request = kzalloc(sizeof(cmd) + \
 	    sizeof(Mpi26NVMeEncapsulatedRequest_t), GFP_KERNEL);
@@ -4560,6 +4567,7 @@ static int mpt3_nvme_submit_command(struct MPT3SAS_ADAPTER *ioc,
 
 	memset(&karg, 0, sizeof(karg));
 	memset(&cqe, 0, sizeof(cqe));
+	memset(&reply, 0, sizeof(reply));
 	memset(&kencap, 0, sizeof(kencap));
 	karg.hdr.port_number = port_num;
 	karg.timeout = 120;
@@ -4571,13 +4579,14 @@ static int mpt3_nvme_submit_command(struct MPT3SAS_ADAPTER *ioc,
 	 * allocated by DMA.
 	 */
 	karg.data_sge_offset = (sizeof(cmd) + sizeof(*nvme_encap_request)) / 4;
-	karg.max_reply_bytes = 0;
+	karg.max_reply_bytes = sizeof(reply);
 	karg.max_sense_bytes = sizeof(cqe);
 
 	/*
-	 * We can set reply_buf to MPI26_NVME_FLAGS_READ but not required
+	 * The reply frame holds the IOC status, which is the only indication
+	 * of a failure the IOC reports without an NVMe error response.
 	 */
-	kencap.reply_buf = NULL;
+	kencap.reply_buf = &reply;
 
 	/*
 	 * Firmware writes CQE to sense_buf
@@ -4627,13 +4636,17 @@ static int mpt3_nvme_submit_command(struct MPT3SAS_ADAPTER *ioc,
 	mutex_unlock(&ioc->pci_access_mutex);
 
 	if (ret)
-		return (ret);
+		goto out;
 
-	ret = cqe.status >> 1;
+	ret = le16_to_cpu(cqe.status) >> 1;
+	if (!ret && (le16_to_cpu(reply.IOCStatus) & MPI2_IOCSTATUS_MASK) !=
+	    MPI2_IOCSTATUS_SUCCESS)
+		ret = -EIO;
 
 	if (result)
 		*result = le64_to_cpu(cqe.result.u64);
 
+out:
 	kfree(nvme_encap_request);
 	return (ret);
 }
