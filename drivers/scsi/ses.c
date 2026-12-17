@@ -38,7 +38,7 @@ struct ses_device {
 	short page2_len;
 	int page10_len;
 	int page10_valid;	/* length of the data in page10, or 0 */
-	struct mutex lock;	/* serializes ses_enclosure_data_process() */
+	struct mutex lock;	/* serializes refreshes and slot matching */
 };
 
 struct ses_component {
@@ -585,9 +585,11 @@ struct efd {
 static int ses_enclosure_find_by_addr(struct enclosure_device *edev,
 				      struct efd *efd)
 {
-	int i;
+	struct ses_device *ses_dev = edev->scratch;
 	struct ses_component *scomp;
+	int i, found = 0;
 
+	mutex_lock(&ses_dev->lock);
 	for (i = 0; i < edev->components; i++) {
 		scomp = edev->component[i].scratch;
 		if (scomp->protocol != efd->protocol || scomp->addr != efd->addr)
@@ -598,9 +600,11 @@ static int ses_enclosure_find_by_addr(struct enclosure_device *edev,
 			enclosure_remove_device(edev, efd->dev);
 		if (enclosure_add_device(edev, i, efd->dev) == 0)
 			kobject_uevent(&efd->dev->kobj, KOBJ_CHANGE);
-		return 1;
+		found = 1;
+		break;
 	}
-	return 0;
+	mutex_unlock(&ses_dev->lock);
+	return found;
 }
 
 #define INIT_ALLOC_SIZE 32
@@ -875,6 +879,8 @@ static void ses_match_nvme_slots_to_enclosure(struct enclosure_device *edev)
 {
 	int i;
 	int enclosure_domain = ses_get_enclosure_pci_domain(edev);
+	struct ses_device *ses_dev = edev->scratch;
+
 	for (i = 0; i < edev->components; i++) {
 		struct ses_component *scomp = edev->component[i].scratch;
 		struct pci_dev *pdev;
@@ -893,10 +899,13 @@ static void ses_match_nvme_slots_to_enclosure(struct enclosure_device *edev)
 		if (!pdev->dev.driver || strcmp(pdev->dev.driver->name, "nvme") != 0)
 			goto put_dev;
 
+		/* ctrl_dev is not referenced, so do not sleep before it is linked */
+		mutex_lock(&ses_dev->lock);
 		ctrl_dev = get_nvme_controller_device(pdev);
 		if (ctrl_dev)
 			if (enclosure_add_device(edev, i, ctrl_dev) == 0)
 				kobject_uevent(&ctrl_dev->kobj, KOBJ_CHANGE);
+		mutex_unlock(&ses_dev->lock);
 
 put_dev:
 		pci_dev_put(pdev);
