@@ -503,6 +503,8 @@ static int ses_process_descriptor(struct enclosure_component *ecomp,
 
 	switch ((int)proto) {
 	case SCSI_PROTOCOL_ATA:
+		if (max_desc_len < (eip ? 12 : 8))
+			return 1;
 		d = desc + 4;
 		if (eip) {
 			slot = get_unaligned_be32(d);
@@ -544,7 +546,8 @@ static int ses_process_descriptor(struct enclosure_component *ecomp,
 			(u64)d[19];
 		break;
 	case SCSI_PROTOCOL_PCIE:
-		if (!eip || max_desc_len < 76)
+		/* the header, the device information and one port */
+		if (!eip || max_desc_len < 80)
 			return 1;
 
 		d = desc + 4;
