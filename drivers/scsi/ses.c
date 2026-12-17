@@ -37,7 +37,7 @@ struct ses_device {
 	short page1_num_types;
 	short page2_len;
 	int page10_len;
-	int page10_valid;	/* length of the complete page in page10, or 0 */
+	int page10_valid;	/* length of the data in page10, or 0 */
 	struct mutex lock;	/* serializes ses_enclosure_data_process() */
 };
 
@@ -590,6 +590,9 @@ static int ses_enclosure_find_by_addr(struct enclosure_device *edev,
 		if (scomp->protocol != efd->protocol || scomp->addr != efd->addr)
 			continue;
 
+		/* if the device has moved, drop the link to its previous slot */
+		if (edev->component[i].dev != efd->dev)
+			enclosure_remove_device(edev, efd->dev);
 		if (enclosure_add_device(edev, i, efd->dev) == 0)
 			kobject_uevent(&efd->dev->kobj, KOBJ_CHANGE);
 		return 1;
@@ -620,9 +623,15 @@ static void ses_remove_stale_components(struct enclosure_device *edev)
 	}
 }
 
+/* The size of page 10 according to its header. */
+static int ses_page10_size(struct ses_device *ses_dev)
+{
+	return get_unaligned_be16(&ses_dev->page10[2]) + 4;
+}
+
 /*
- * Return the length of page 10 if all of it arrived in ses_dev->page10 by a
- * read that left @resid bytes of the buffer unfilled, or 0.
+ * Return how much of page 10 arrived in ses_dev->page10 by a read that left
+ * @resid bytes of the buffer unfilled, or 0 if there is no usable page.
  */
 static int ses_page10_valid(struct ses_device *ses_dev, int resid)
 {
@@ -632,14 +641,14 @@ static int ses_page10_valid(struct ses_device *ses_dev, int resid)
 	/* the page is at least its 8-byte header */
 	if (resid < 0 || xfer < 8)
 		return 0;
-	len = get_unaligned_be16(&ses_dev->page10[2]) + 4;
-	return len >= 8 && len <= xfer ? len : 0;
+	len = ses_page10_size(ses_dev);
+	return len >= 8 ? min(len, xfer) : 0;
 }
 
 /*
  * Re-read page 10, and once more into a larger buffer if it has grown since
- * the buffer was sized. A failed read may have changed the buffer, so the
- * page is only kept as valid if a read of it succeeded and was complete.
+ * the buffer was sized. If some of the page is still missing, the part that
+ * arrived is used and the other slots keep what they had.
  */
 static void ses_read_page10(struct scsi_device *sdev,
 			    struct ses_device *ses_dev)
@@ -653,8 +662,8 @@ static void ses_read_page10(struct scsi_device *sdev,
 		return;
 	ses_dev->page10_valid = ses_page10_valid(ses_dev, resid);
 	/* the allocation length is 16 bits */
-	len = min_t(int, get_unaligned_be16(&ses_dev->page10[2]) + 4, U16_MAX);
-	if (ses_dev->page10_valid || len <= ses_dev->page10_len)
+	len = min_t(int, ses_page10_size(ses_dev), U16_MAX);
+	if (len <= ses_dev->page10_len)
 		return;
 
 	buf = kzalloc(len, GFP_KERNEL);
@@ -687,7 +696,8 @@ static void ses_enclosure_data_process(struct enclosure_device *edev,
 		goto simple_populate;
 
 	/* re-read page 10, unless ses_intf_add() has just read all of it */
-	if (ses_dev->page10 && !(create && ses_dev->page10_valid)) {
+	if (ses_dev->page10 &&
+	    !(create && ses_dev->page10_valid == ses_page10_size(ses_dev))) {
 		ses_read_page10(sdev, ses_dev);
 		addr_refreshed = ses_dev->page10_valid;
 	}
