@@ -36,7 +36,9 @@ struct ses_device {
 	short page1_len;
 	short page1_num_types;
 	short page2_len;
-	short page10_len;
+	int page10_len;
+	int page10_valid;	/* length of the data in page10, or 0 */
+	struct mutex lock;	/* serializes refreshes and slot matching */
 };
 
 struct ses_component {
@@ -84,8 +86,8 @@ static void init_device_slot_control(unsigned char *dest_desc,
 }
 
 
-static int ses_recv_diag(struct scsi_device *sdev, int page_code,
-			 void *buf, int bufflen)
+static int __ses_recv_diag(struct scsi_device *sdev, int page_code,
+			   void *buf, int bufflen, int *resid)
 {
 	int ret;
 	unsigned char cmd[] = {
@@ -119,6 +121,7 @@ static int ses_recv_diag(struct scsi_device *sdev, int page_code,
 	};
 	const struct scsi_exec_args exec_args = {
 		.failures = &failures,
+		.resid = resid,
 	};
 
 	ret = scsi_execute_cmd(sdev, cmd, REQ_OP_DRV_IN, buf, bufflen,
@@ -139,6 +142,12 @@ static int ses_recv_diag(struct scsi_device *sdev, int page_code,
 		    page_code, recv_page_code);
 
 	return -EINVAL;
+}
+
+static int ses_recv_diag(struct scsi_device *sdev, int page_code,
+			 void *buf, int bufflen)
+{
+	return __ses_recv_diag(sdev, page_code, buf, bufflen, NULL);
 }
 
 static int ses_send_diag(struct scsi_device *sdev, int page_code,
@@ -494,6 +503,8 @@ static int ses_process_descriptor(struct enclosure_component *ecomp,
 
 	switch ((int)proto) {
 	case SCSI_PROTOCOL_ATA:
+		if (max_desc_len < (eip ? 12 : 8))
+			return 1;
 		d = desc + 4;
 		if (eip) {
 			slot = get_unaligned_be32(d);
@@ -535,7 +546,8 @@ static int ses_process_descriptor(struct enclosure_component *ecomp,
 			(u64)d[19];
 		break;
 	case SCSI_PROTOCOL_PCIE:
-		if (!eip || max_desc_len < 76)
+		/* the header, the device information and one port */
+		if (!eip || max_desc_len < 80)
 			return 1;
 
 		d = desc + 4;
@@ -573,19 +585,26 @@ struct efd {
 static int ses_enclosure_find_by_addr(struct enclosure_device *edev,
 				      struct efd *efd)
 {
-	int i;
+	struct ses_device *ses_dev = edev->scratch;
 	struct ses_component *scomp;
+	int i, found = 0;
 
+	mutex_lock(&ses_dev->lock);
 	for (i = 0; i < edev->components; i++) {
 		scomp = edev->component[i].scratch;
 		if (scomp->protocol != efd->protocol || scomp->addr != efd->addr)
 			continue;
 
+		/* if the device has moved, drop the link to its previous slot */
+		if (edev->component[i].dev != efd->dev)
+			enclosure_remove_device(edev, efd->dev);
 		if (enclosure_add_device(edev, i, efd->dev) == 0)
 			kobject_uevent(&efd->dev->kobj, KOBJ_CHANGE);
-		return 1;
+		found = 1;
+		break;
 	}
-	return 0;
+	mutex_unlock(&ses_dev->lock);
+	return found;
 }
 
 #define INIT_ALLOC_SIZE 32
@@ -611,6 +630,62 @@ static void ses_remove_stale_components(struct enclosure_device *edev)
 	}
 }
 
+/* The size of page 10 according to its header. */
+static int ses_page10_size(struct ses_device *ses_dev)
+{
+	return get_unaligned_be16(&ses_dev->page10[2]) + 4;
+}
+
+/*
+ * Return how much of page 10 arrived in ses_dev->page10 by a read that left
+ * @resid bytes of the buffer unfilled, or 0 if there is no usable page.
+ */
+static int ses_page10_valid(struct ses_device *ses_dev, int resid)
+{
+	int xfer = ses_dev->page10_len - resid;
+	int len;
+
+	/* the page is at least its 8-byte header */
+	if (resid < 0 || xfer < 8)
+		return 0;
+	len = ses_page10_size(ses_dev);
+	return len >= 8 ? min(len, xfer) : 0;
+}
+
+/*
+ * Re-read page 10, and once more into a larger buffer if it has grown since
+ * the buffer was sized. If some of the page is still missing, the part that
+ * arrived is used and the other slots keep what they had.
+ */
+static void ses_read_page10(struct scsi_device *sdev,
+			    struct ses_device *ses_dev)
+{
+	unsigned char *buf;
+	int len, resid = 0;
+
+	ses_dev->page10_valid = 0;
+	if (__ses_recv_diag(sdev, 10, ses_dev->page10, ses_dev->page10_len,
+			    &resid))
+		return;
+	ses_dev->page10_valid = ses_page10_valid(ses_dev, resid);
+	/* the allocation length is 16 bits */
+	len = min_t(int, ses_page10_size(ses_dev), U16_MAX);
+	if (len <= ses_dev->page10_len)
+		return;
+
+	buf = kzalloc(len, GFP_KERNEL);
+	if (!buf)
+		return;
+	if (__ses_recv_diag(sdev, 10, buf, len, &resid)) {
+		kfree(buf);
+		return;
+	}
+	kfree(ses_dev->page10);
+	ses_dev->page10 = buf;
+	ses_dev->page10_len = len;
+	ses_dev->page10_valid = ses_page10_valid(ses_dev, resid);
+}
+
 static void ses_enclosure_data_process(struct enclosure_device *edev,
 				       struct scsi_device *sdev,
 				       int create)
@@ -623,13 +698,16 @@ static void ses_enclosure_data_process(struct enclosure_device *edev,
 	unsigned char *hdr_buf = kzalloc(INIT_ALLOC_SIZE, GFP_KERNEL);
 	bool addr_refreshed = false;
 
+	mutex_lock(&ses_dev->lock);
 	if (!hdr_buf)
 		goto simple_populate;
 
-	/* re-read page 10 */
+	/* re-read page 10, unless ses_intf_add() has just read all of it */
 	if (ses_dev->page10 &&
-	    !ses_recv_diag(sdev, 10, ses_dev->page10, ses_dev->page10_len))
-		addr_refreshed = true;
+	    !(create && ses_dev->page10_valid == ses_page10_size(ses_dev))) {
+		ses_read_page10(sdev, ses_dev);
+		addr_refreshed = ses_dev->page10_valid;
+	}
 	/* Page 7 for the descriptors is optional */
 	result = ses_recv_diag(sdev, 7, hdr_buf, INIT_ALLOC_SIZE);
 	if (result)
@@ -656,7 +734,7 @@ static void ses_enclosure_data_process(struct enclosure_device *edev,
 	}
 	if (!create)
 		spin_lock(&edev->enc_lock);
-	if (ses_dev->page10 && ses_dev->page10_len > 9)
+	if (ses_dev->page10_valid > 9)
 		addl_desc_ptr = ses_dev->page10 + 8;
 	type_ptr = ses_dev->page1_types;
 	components = 0;
@@ -698,7 +776,7 @@ static void ses_enclosure_data_process(struct enclosure_device *edev,
 
 				if (!IS_ERR(ecomp)) {
 					if (addl_desc_ptr) {
-						max_desc_len = ses_dev->page10_len -
+						max_desc_len = ses_dev->page10_valid -
 						    (addl_desc_ptr - ses_dev->page10);
 						if (ses_process_descriptor(ecomp,
 						    addl_desc_ptr,
@@ -723,7 +801,7 @@ static void ses_enclosure_data_process(struct enclosure_device *edev,
 			     type_ptr[0] == ENCLOSURE_COMPONENT_SCSI_INITIATOR_PORT ||
 			     type_ptr[0] == ENCLOSURE_COMPONENT_CONTROLLER_ELECTRONICS)) {
 				addl_desc_ptr += addl_desc_ptr[1] + 2;
-				if (addl_desc_ptr + 1 >= ses_dev->page10 + ses_dev->page10_len)
+				if (addl_desc_ptr + 1 >= ses_dev->page10 + ses_dev->page10_valid)
 					addl_desc_ptr = NULL;
 			}
 		}
@@ -741,6 +819,7 @@ static void ses_enclosure_data_process(struct enclosure_device *edev,
 	 */
 	if (!create && addr_refreshed)
 		ses_remove_stale_components(edev);
+	mutex_unlock(&ses_dev->lock);
 }
 
 static int ses_get_enclosure_pci_domain(struct enclosure_device *edev)
@@ -800,6 +879,8 @@ static void ses_match_nvme_slots_to_enclosure(struct enclosure_device *edev)
 {
 	int i;
 	int enclosure_domain = ses_get_enclosure_pci_domain(edev);
+	struct ses_device *ses_dev = edev->scratch;
+
 	for (i = 0; i < edev->components; i++) {
 		struct ses_component *scomp = edev->component[i].scratch;
 		struct pci_dev *pdev;
@@ -818,10 +899,13 @@ static void ses_match_nvme_slots_to_enclosure(struct enclosure_device *edev)
 		if (!pdev->dev.driver || strcmp(pdev->dev.driver->name, "nvme") != 0)
 			goto put_dev;
 
+		/* ctrl_dev is not referenced, so do not sleep before it is linked */
+		mutex_lock(&ses_dev->lock);
 		ctrl_dev = get_nvme_controller_device(pdev);
 		if (ctrl_dev)
 			if (enclosure_add_device(edev, i, ctrl_dev) == 0)
 				kobject_uevent(&ctrl_dev->kobj, KOBJ_CHANGE);
+		mutex_unlock(&ses_dev->lock);
 
 put_dev:
 		pci_dev_put(pdev);
@@ -911,7 +995,7 @@ static int ses_intf_add(struct device *cdev)
 	unsigned char *buf = NULL, *hdr_buf, *type_ptr, page;
 	struct ses_device *ses_dev;
 	u32 result;
-	int i, types, len, components = 0;
+	int i, types, len, resid = 0, components = 0;
 	int err = -ENOMEM;
 	int num_enclosures;
 	struct enclosure_device *edev;
@@ -946,6 +1030,7 @@ static int ses_intf_add(struct device *cdev)
 	hdr_buf = kzalloc(INIT_ALLOC_SIZE, GFP_KERNEL);
 	if (!hdr_buf || !ses_dev)
 		goto err_init_free;
+	mutex_init(&ses_dev->lock);
 
 	page = 1;
 	result = ses_recv_diag(sdev, page, hdr_buf, INIT_ALLOC_SIZE);
@@ -1013,15 +1098,18 @@ static int ses_intf_add(struct device *cdev)
 	if (!result) {
 
 		len = (hdr_buf[2] << 8) + hdr_buf[3] + 4;
+		/* the allocation length is 16 bits */
+		len = min_t(int, len, U16_MAX);
 		buf = kzalloc(len, GFP_KERNEL);
 		if (!buf)
 			goto err_free;
 
-		result = ses_recv_diag(sdev, page, buf, len);
+		result = __ses_recv_diag(sdev, page, buf, len, &resid);
 		if (result)
 			goto recv_failed;
 		ses_dev->page10 = buf;
 		ses_dev->page10_len = len;
+		ses_dev->page10_valid = ses_page10_valid(ses_dev, resid);
 		buf = NULL;
 	}
 page2_not_supported:
@@ -1089,6 +1177,7 @@ page2_not_supported:
 	kfree(ses_dev->page10);
 	kfree(ses_dev->page2);
 	kfree(ses_dev->page1);
+	mutex_destroy(&ses_dev->lock);
  err_init_free:
 	kfree(ses_dev);
 	kfree(hdr_buf);
@@ -1151,6 +1240,7 @@ static void ses_intf_remove_enclosure(struct scsi_device *sdev)
 	kfree(ses_dev->page10);
 	kfree(ses_dev->page1);
 	kfree(ses_dev->page2);
+	mutex_destroy(&ses_dev->lock);
 	kfree(ses_dev);
 
 	if (edev->components)
