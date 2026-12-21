@@ -21,6 +21,8 @@
 
 static LIST_HEAD(container_list);
 static DEFINE_MUTEX(container_list_lock);
+/* serializes changes of the device linked to a component */
+static DEFINE_MUTEX(enclosure_link_lock);
 static struct class enclosure_class;
 
 /**
@@ -364,15 +366,16 @@ int enclosure_add_device(struct enclosure_device *edev, int component,
 			 struct device *dev)
 {
 	struct enclosure_component *cdev;
-	int err;
+	int err = -EEXIST;
 
 	if (!edev || component >= edev->components)
 		return -EINVAL;
 
 	cdev = &edev->component[component];
 
+	mutex_lock(&enclosure_link_lock);
 	if (cdev->dev == dev)
-		return -EEXIST;
+		goto out;
 
 	if (cdev->dev) {
 		enclosure_remove_links(cdev);
@@ -384,6 +387,8 @@ int enclosure_add_device(struct enclosure_device *edev, int component,
 		put_device(cdev->dev);
 		cdev->dev = NULL;
 	}
+out:
+	mutex_unlock(&enclosure_link_lock);
 	return err;
 }
 EXPORT_SYMBOL_GPL(enclosure_add_device);
@@ -399,21 +404,24 @@ EXPORT_SYMBOL_GPL(enclosure_add_device);
 int enclosure_remove_device(struct enclosure_device *edev, struct device *dev)
 {
 	struct enclosure_component *cdev;
-	int i;
+	int i, ret = -ENODEV;
 
 	if (!edev || !dev)
 		return -EINVAL;
 
+	mutex_lock(&enclosure_link_lock);
 	for (i = 0; i < edev->components; i++) {
 		cdev = &edev->component[i];
 		if (cdev->dev == dev) {
 			enclosure_remove_links(cdev);
 			put_device(dev);
 			cdev->dev = NULL;
-			return 0;
+			ret = 0;
+			break;
 		}
 	}
-	return -ENODEV;
+	mutex_unlock(&enclosure_link_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(enclosure_remove_device);
 
